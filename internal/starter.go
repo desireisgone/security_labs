@@ -10,39 +10,14 @@ import (
 )
 
 const (
-	imageDirectoryEntryImport = 1
+	imageDirectoryEntryImport = 1 // индекс таблицы импортов в DataDirectory
 	imageImportDescriptorSize = 20
 	imageSectionHeaderSize    = 40
-	maxImportNameLength       = 4096
-	maxImportDescriptors      = 65536
-	maxThunkEntries           = 1_000_000
 
 	netFunctionsPath = "./resource/net_functions.txt"
 )
 
 var networkFunctions map[string]struct{}
-
-type importedFunction struct {
-	Name string
-	DLL  string
-}
-
-type sectionHeader struct {
-	Name             string
-	VirtualSize      uint32
-	VirtualAddress   uint32
-	SizeOfRawData    uint32
-	PointerToRawData uint32
-}
-
-type peImage struct {
-	data          []byte
-	is64          bool
-	sizeOfHeaders uint32
-	importRVA     uint32
-	importSize    uint32
-	sections      []sectionHeader
-}
 
 func makeNetworkFunctionSet() error {
 	file, err := os.Open(netFunctionsPath)

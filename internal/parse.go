@@ -3,281 +3,211 @@ package internal
 import (
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 )
 
+type importedFunction struct {
+	Name string
+	DLL  string
+}
+
+type sectionHeader struct {
+	Name             string
+	VirtualSize      uint32
+	VirtualAddress   uint32
+	SizeOfRawData    uint32
+	PointerToRawData uint32
+}
+
+type peImage struct {
+	data          []byte
+	is64          bool
+	sizeOfHeaders uint32
+	importRVA     uint32
+	importSize    uint32
+	sections      []sectionHeader
+}
+
 func parsePE(data []byte) (*peImage, error) {
-	if len(data) < 2 || data[0] != 'M' || data[1] != 'Z' {
-		return nil, errors.New("нет сигнатуры MZ")
+	if len(data) < 0x40 || string(data[:2]) != "MZ" {
+		return nil, errors.New("неверный DOS Header")
 	}
-
-	// e_lfanew находится по смещению 0x3C
-	peOffset32, err := readU32(data, 0x3C)
-	if err != nil {
-		return nil, err
-	}
+	peOffset32, _ := readU32(data, 0x3C)
 	peOffset := uint64(peOffset32)
-
-	// PE сигнатура (4 байта) + coff (20 байт).
-	if !hasRange(data, peOffset, 4+20) {
-		return nil, errors.New("NT Headers выходят за пределы файла")
-	}
-	if string(data[peOffset:peOffset+4]) != "PE\x00\x00" {
-		return nil, errors.New("неверная сигнатура PE\\0\\0 по адресу e_lfanew")
+	if !hasRange(data, peOffset, 24) || string(data[peOffset:peOffset+4]) != "PE\x00\x00" {
+		return nil, errors.New("неверный NT Header")
 	}
 
-	coffOffset := peOffset + 4
-	numberOfSections, err := readU16(data, coffOffset+2)
-	if err != nil {
-		return nil, err
-	}
-	sizeOfOptionalHeader, err := readU16(data, coffOffset+16)
-	if err != nil {
-		return nil, err
-	}
-
-	optionalHeaderOffset := coffOffset + 20
-	optionalHeaderSize := uint64(sizeOfOptionalHeader)
-	if !hasRange(data, optionalHeaderOffset, optionalHeaderSize) {
-		return nil, errors.New("Optional Header выходит за пределы файла")
-	}
-	if optionalHeaderSize < 2 {
-		return nil, errors.New("Optional Header слишком мал")
+	coff := peOffset + 4
+	numberOfSections, _ := readU16(data, coff+2)
+	optionalSize, _ := readU16(data, coff+16)
+	optional := coff + 20
+	optSize := uint64(optionalSize)
+	if optSize < 64 || !hasRange(data, optional, optSize) {
+		return nil, errors.New("неверный Optional Header")
 	}
 
-	magic, err := readU16(data, optionalHeaderOffset)
-	if err != nil {
-		return nil, err
-	}
-
-	var (
-		numberOfRvaAndSizesOffset uint64
-		dataDirectoryOffset       uint64
-		is64                      bool
-	)
+	magic, _ := readU16(data, optional)
+	countOffset, directoryOffset := uint64(92), uint64(96)
+	is64 := false
 	switch magic {
-	case 0x10B: // PE32 / IMAGE_OPTIONAL_HEADER32
-		numberOfRvaAndSizesOffset = 92
-		dataDirectoryOffset = 96
-	case 0x20B: // PE32+ / IMAGE_OPTIONAL_HEADER64
-		numberOfRvaAndSizesOffset = 108
-		dataDirectoryOffset = 112
-		is64 = true
+	case 0x10B:
+	case 0x20B:
+		countOffset, directoryOffset, is64 = 108, 112, true
 	default:
-		return nil, fmt.Errorf("неподдерживаемая сигнатура Optional Header: 0x%X", magic)
+		return nil, fmt.Errorf("неподдерживаемый формат PE: 0x%X", magic)
 	}
-
-	sizeOfHeaders, err := readU32(data, optionalHeaderOffset+60)
-	if err != nil || optionalHeaderSize < 64 {
-		return nil, errors.New("в Optional Header отсутствует поле SizeOfHeaders")
-	}
+	sizeOfHeaders, _ := readU32(data, optional+60)
 
 	var importRVA, importSize uint32
-	if optionalHeaderSize >= numberOfRvaAndSizesOffset+4 {
-		numberOfDirectories, readErr := readU32(data, optionalHeaderOffset+numberOfRvaAndSizesOffset)
-		if readErr != nil {
-			return nil, readErr
-		}
-		if numberOfDirectories > imageDirectoryEntryImport {
-			importEntryOffset := optionalHeaderOffset + dataDirectoryOffset + imageDirectoryEntryImport*8
-			if !hasRange(data, importEntryOffset, 8) || importEntryOffset+8 > optionalHeaderOffset+optionalHeaderSize {
-				return nil, errors.New("Import Data Directory не помещается в Optional Header")
+	if optSize >= countOffset+4 {
+		count, _ := readU32(data, optional+countOffset)
+		if count > imageDirectoryEntryImport {
+			if optSize < directoryOffset+16 {
+				return nil, errors.New("Import Directory выходит за Optional Header")
 			}
-			importRVA, err = readU32(data, importEntryOffset)
-			if err != nil {
-				return nil, err
-			}
-			importSize, err = readU32(data, importEntryOffset+4)
-			if err != nil {
-				return nil, err
-			}
+			entry := optional + directoryOffset + 8
+			importRVA, _ = readU32(data, entry)
+			importSize, _ = readU32(data, entry+4)
 		}
 	}
 
-	// Section Table начинается сразу после Optional Header. Её смещение
-	// определяется SizeOfOptionalHeader из COFF File Header.
-	sectionTableOffset := optionalHeaderOffset + optionalHeaderSize
-	sectionTableSize := uint64(numberOfSections) * imageSectionHeaderSize
-	if !hasRange(data, sectionTableOffset, sectionTableSize) {
+	sectionTable := optional + optSize
+	if !hasRange(data, sectionTable, uint64(numberOfSections)*imageSectionHeaderSize) {
 		return nil, errors.New("таблица секций выходит за пределы файла")
 	}
-
 	sections := make([]sectionHeader, 0, numberOfSections)
 	for i := uint64(0); i < uint64(numberOfSections); i++ {
-		off := sectionTableOffset + i*imageSectionHeaderSize
-		nameBytes := data[off : off+8]
-		nameEnd := 0
-		for nameEnd < len(nameBytes) && nameBytes[nameEnd] != 0 {
-			nameEnd++
-		}
+		off := sectionTable + i*imageSectionHeaderSize
+		name := strings.SplitN(string(data[off:off+8]), "\x00", 2)[0]
 		virtualSize, _ := readU32(data, off+8)
 		virtualAddress, _ := readU32(data, off+12)
-		sizeOfRawData, _ := readU32(data, off+16)
-		pointerToRawData, _ := readU32(data, off+20)
-
+		rawSize, _ := readU32(data, off+16)
+		rawOffset, _ := readU32(data, off+20)
 		sections = append(sections, sectionHeader{
-			Name:             string(nameBytes[:nameEnd]),
-			VirtualSize:      virtualSize,
-			VirtualAddress:   virtualAddress,
-			SizeOfRawData:    sizeOfRawData,
-			PointerToRawData: pointerToRawData,
+			Name: name, VirtualSize: virtualSize, VirtualAddress: virtualAddress,
+			SizeOfRawData: rawSize, PointerToRawData: rawOffset,
 		})
 	}
 
 	return &peImage{
-		data:          data,
-		is64:          is64,
-		sizeOfHeaders: sizeOfHeaders,
-		importRVA:     importRVA,
-		importSize:    importSize,
-		sections:      sections,
+		data: data, is64: is64, sizeOfHeaders: sizeOfHeaders,
+		importRVA: importRVA, importSize: importSize, sections: sections,
 	}, nil
 }
 
-// rvaToOffset преобразует RVA в файловое смещение.
-// Для заголовков RVA совпадает с File Offset. Для секций используется:
-// PointerToRawData + (RVA - VirtualAddress).
-// Виртуальная часть секции без raw-данных не может быть прочитана из файла.
-func (p *peImage) rvaToOffset(rva uint32) (offset, available int, err error) {
+func (p *peImage) rvaToOffset(rva uint32) (int, int, error) {
 	r := uint64(rva)
+	fileSize := uint64(len(p.data))
 
+	// заголовки: RVA = File Offset
 	if r < uint64(p.sizeOfHeaders) {
-		if r >= uint64(len(p.data)) {
-			return 0, 0, fmt.Errorf("RVA 0x%X указывает за пределы файла", rva)
+		if r >= fileSize {
+			return 0, 0, fmt.Errorf("RVA 0x%X выходит за пределы файла", rva)
 		}
-		availableBytes := uint64(p.sizeOfHeaders) - r
-		if fileBytes := uint64(len(p.data)) - r; availableBytes > fileBytes {
-			availableBytes = fileBytes
+		available := uint64(p.sizeOfHeaders) - r
+		if available > fileSize-r {
+			available = fileSize - r
 		}
-		return int(r), int(availableBytes), nil
+		return int(r), int(available), nil
 	}
 
-	for _, section := range p.sections {
-		sectionStart := uint64(section.VirtualAddress)
-		if r < sectionStart {
+	// секции: PointerToRawData + RVA - VirtualAddress
+	for _, s := range p.sections {
+		start := uint64(s.VirtualAddress)
+		if r < start {
 			continue
 		}
-		delta := r - sectionStart
-		virtualSpan := uint64(section.VirtualSize)
-		if uint64(section.SizeOfRawData) > virtualSpan {
-			virtualSpan = uint64(section.SizeOfRawData)
+		delta := r - start
+		span := uint64(s.VirtualSize)
+		if uint64(s.SizeOfRawData) > span {
+			span = uint64(s.SizeOfRawData)
 		}
-		if delta >= virtualSpan {
+		if delta >= span {
 			continue
 		}
-		if delta >= uint64(section.SizeOfRawData) {
-			return 0, 0, fmt.Errorf("RVA 0x%X находится в виртуальной части секции %q, отсутствующей в файле", rva, section.Name)
+		if delta >= uint64(s.SizeOfRawData) {
+			return 0, 0, fmt.Errorf("RVA 0x%X не имеет данных в файле (секция %q)", rva, s.Name)
 		}
 
-		off := uint64(section.PointerToRawData) + delta
-		if off >= uint64(len(p.data)) {
-			return 0, 0, fmt.Errorf("raw-смещение секции %q выходит за пределы файла", section.Name)
+		off := uint64(s.PointerToRawData) + delta
+		if off >= fileSize {
+			return 0, 0, fmt.Errorf("смещение секции %q выходит за пределы файла", s.Name)
 		}
-		availableBytes := uint64(section.SizeOfRawData) - delta
-		if fileBytes := uint64(len(p.data)) - off; availableBytes > fileBytes {
-			availableBytes = fileBytes
+		available := uint64(s.SizeOfRawData) - delta
+		if available > fileSize-off {
+			available = fileSize - off
 		}
-		return int(off), int(availableBytes), nil
+		return int(off), int(available), nil
 	}
-
-	return 0, 0, fmt.Errorf("RVA 0x%X не принадлежит заголовкам или секциям", rva)
+	return 0, 0, fmt.Errorf("RVA 0x%X не найдена в заголовках или секциях", rva)
 }
 
 func (p *peImage) readRVA(rva uint32, size uint64) ([]byte, error) {
-	offset, available, err := p.rvaToOffset(rva)
+	off, available, err := p.rvaToOffset(rva)
 	if err != nil {
 		return nil, err
 	}
 	if size > uint64(available) {
-		return nil, fmt.Errorf("по RVA 0x%X недостаточно данных: нужно %d, доступно %d", rva, size, available)
+		return nil, fmt.Errorf("недостаточно данных по RVA 0x%X", rva)
 	}
-	return p.data[offset : offset+int(size)], nil
+	return p.data[off : off+int(size)], nil
 }
 
 func (p *peImage) readCStringAtRVA(rva uint32) (string, error) {
-	offset, available, err := p.rvaToOffset(rva)
+	off, available, err := p.rvaToOffset(rva)
 	if err != nil {
 		return "", err
 	}
-	limit := available
-	if limit > maxImportNameLength {
-		limit = maxImportNameLength
-	}
-	for i := 0; i < limit; i++ {
-		if p.data[offset+i] == 0 {
-			return string(p.data[offset : offset+i]), nil
+	for i := 0; i < available; i++ {
+		if p.data[off+i] == 0 {
+			return string(p.data[off : off+i]), nil
 		}
 	}
-	return "", fmt.Errorf("строка по RVA 0x%X не завершена нулевым байтом", rva)
+	return "", fmt.Errorf("строка по RVA 0x%X не завершена нулём", rva)
 }
 
-func addRVA(base uint32, delta uint64) (uint32, error) {
-	value := uint64(base) + delta
-	if value > uint64(^uint32(0)) {
-		return 0, errors.New("переполнение RVA")
-	}
-	return uint32(value), nil
-}
-
-// parseImports вручную обходит IMAGE_IMPORT_DESCRIPTOR, ILT/IAT и
-// IMAGE_IMPORT_BY_NAME, извлекая DLL и имена функций.
 func parseImports(p *peImage) ([]importedFunction, error) {
 	if p.importRVA == 0 || p.importSize == 0 {
 		return nil, nil
 	}
 	if p.importSize < imageImportDescriptorSize {
-		return nil, errors.New("размер Import Directory меньше одного дескриптора")
+		return nil, errors.New("слишком маленькая Import Directory")
 	}
 
-	pointerSize := uint64(4)
-	ordinalFlag := uint64(0x80000000)
+	pointerSize, ordinalFlag := uint32(4), uint64(0x80000000)
 	if p.is64 {
-		pointerSize = 8
-		ordinalFlag = 0x8000000000000000
+		pointerSize, ordinalFlag = 8, 0x8000000000000000
 	}
+	maxDescriptors := uint32(p.importSize) / imageImportDescriptorSize
 
 	found := make([]importedFunction, 0)
-	seen := make(map[string]struct{})
 	terminated := false
-	maxDescriptors := uint64(p.importSize) / imageImportDescriptorSize
-	if maxDescriptors > maxImportDescriptors {
-		maxDescriptors = maxImportDescriptors
-	}
-
-	for i := uint64(0); i < maxDescriptors; i++ {
-		descriptorRVA, err := addRVA(p.importRVA, i*imageImportDescriptorSize)
+	for i := uint32(0); i < maxDescriptors; i++ {
+		descRVA := p.importRVA + i*imageImportDescriptorSize
+		desc, err := p.readRVA(descRVA, imageImportDescriptorSize)
 		if err != nil {
-			return found, err
-		}
-		desc, err := p.readRVA(descriptorRVA, imageImportDescriptorSize)
-		if err != nil {
-			return found, fmt.Errorf("чтение IMAGE_IMPORT_DESCRIPTOR #%d: %w", i, err)
+			return found, fmt.Errorf("дескриптор импорта #%d: %w", i, err)
 		}
 
-		originalFirstThunk, _ := readU32(desc, 0)
-		timeDateStamp, _ := readU32(desc, 4)
-		forwarderChain, _ := readU32(desc, 8)
-		dllNameRVA, _ := readU32(desc, 12)
+		originalThunk, _ := readU32(desc, 0)
+		timestamp, _ := readU32(desc, 4)
+		forwarder, _ := readU32(desc, 8)
+		dllRVA, _ := readU32(desc, 12)
 		firstThunk, _ := readU32(desc, 16)
-
-		if originalFirstThunk == 0 && timeDateStamp == 0 && forwarderChain == 0 && dllNameRVA == 0 && firstThunk == 0 {
-			terminated = true // завершающий полностью нулевой дескриптор
+		if originalThunk|timestamp|forwarder|dllRVA|firstThunk == 0 {
+			terminated = true
 			break
 		}
-		if dllNameRVA == 0 {
+		if dllRVA == 0 {
 			continue
 		}
 
-		dllName, err := p.readCStringAtRVA(dllNameRVA)
+		dll, err := p.readCStringAtRVA(dllRVA)
 		if err != nil {
-			return found, fmt.Errorf("чтение имени DLL для дескриптора #%d: %w", i, err)
+			return found, fmt.Errorf("имя DLL #%d: %w", i, err)
 		}
-
-		// Обычно ILT находится по OriginalFirstThunk. Если он равен нулю,
-		// пробуем FirstThunk. В bound-образах этот fallback может содержать
-		// уже разрешённые адреса, а не RVA имён, поэтому такие записи пропускаются.
-		thunkRVA := originalFirstThunk
+		thunkRVA := originalThunk
 		if thunkRVA == 0 {
 			thunkRVA = firstThunk
 		}
@@ -285,15 +215,12 @@ func parseImports(p *peImage) ([]importedFunction, error) {
 			continue
 		}
 
-		thunkTerminated := false
-		for thunkIndex := uint64(0); thunkIndex < maxThunkEntries; thunkIndex++ {
-			entryRVA, err := addRVA(thunkRVA, thunkIndex*pointerSize)
+		thunkEnded := false
+		for j := uint32(0); ; j++ {
+			entryRVA := thunkRVA + j*pointerSize
+			entry, err := p.readRVA(entryRVA, uint64(pointerSize))
 			if err != nil {
-				return found, fmt.Errorf("переполнение RVA таблицы импортов DLL %s", dllName)
-			}
-			entry, err := p.readRVA(entryRVA, pointerSize)
-			if err != nil {
-				return found, fmt.Errorf("чтение thunk #%d DLL %s: %w", thunkIndex, dllName, err)
+				return found, fmt.Errorf("таблица импортов %s: %w", dll, err)
 			}
 
 			var value uint64
@@ -304,61 +231,31 @@ func parseImports(p *peImage) ([]importedFunction, error) {
 				value = uint64(v)
 			}
 			if value == 0 {
-				thunkTerminated = true
+				thunkEnded = true
 				break
 			}
-
-			// IMAGE_ORDINAL_FLAG32/64: импорт по ordinal, имени нет.
-			if value&ordinalFlag != 0 {
-				continue
-			}
-			if value > uint64(^uint32(0)) {
-				// Частый признак bound IAT в PE32+: это не RVA IMAGE_IMPORT_BY_NAME.
+			if value&ordinalFlag != 0 || value > uint64(^uint32(0)) {
 				continue
 			}
 
-			// IMAGE_IMPORT_BY_NAME начинается с WORD Hint, затем идёт Name.
-			functionNameRVA, err := addRVA(uint32(value), 2)
+			nameRVA := uint32(value) + 2
+			name, err := p.readCStringAtRVA(nameRVA)
 			if err != nil {
-				continue
-			}
-			functionName, err := p.readCStringAtRVA(functionNameRVA)
-			if err != nil {
-				// При fallback на FirstThunk это может быть bound-адрес.
-				// Не считаем его именем функции.
-				if originalFirstThunk == 0 {
+				if originalThunk == 0 {
 					continue
 				}
-				return found, fmt.Errorf("чтение имени функции из %s: %w", dllName, err)
+				return found, fmt.Errorf("имя функции из %s: %w", dll, err)
 			}
-
-			if _, ok := networkFunctions[functionName]; !ok {
-				continue
+			if _, ok := networkFunctions[name]; ok {
+				found = append(found, importedFunction{Name: name, DLL: dll})
 			}
-			key := strings.ToLower(dllName) + "!" + strings.ToLower(functionName)
-			if _, duplicate := seen[key]; duplicate {
-				continue
-			}
-			seen[key] = struct{}{}
-			found = append(found, importedFunction{Name: functionName, DLL: dllName})
 		}
-		if !thunkTerminated {
-			return found, fmt.Errorf("таблица импортов DLL %s не завершена нулевым thunk-элементом или превышен лимит", dllName)
+		if !thunkEnded {
+			return found, fmt.Errorf("таблица импортов %s не завершена нулевым элементом", dll)
 		}
 	}
-
-	if !terminated && maxDescriptors < maxImportDescriptors {
-		return found, errors.New("в Import Directory не найден завершающий нулевой IMAGE_IMPORT_DESCRIPTOR")
+	if !terminated {
+		return found, errors.New("Import Directory не завершена нулевым дескриптором")
 	}
-	if !terminated && maxDescriptors == maxImportDescriptors {
-		return found, errors.New("превышен допустимый лимит дескрипторов импорта")
-	}
-
-	sort.Slice(found, func(i, j int) bool {
-		if strings.EqualFold(found[i].DLL, found[j].DLL) {
-			return found[i].Name < found[j].Name
-		}
-		return strings.ToLower(found[i].DLL) < strings.ToLower(found[j].DLL)
-	})
 	return found, nil
 }
